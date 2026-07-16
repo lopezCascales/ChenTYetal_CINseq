@@ -1,0 +1,339 @@
+##############################################################################################################
+#!/usr/bin/env Rscript
+# reload_all_for_patient_figures.R
+# Recarga TODO lo necesario tras un reinicio de sesión, para luego
+# poder correr patient_grouped_figures.R
+
+library(data.table)
+library(dplyr)
+library(tidyr)
+library(openxlsx)
+library(glue)
+library(ComplexHeatmap)
+library(circlize)
+
+setwd("~/LABMEMBERS/TSAIYING")
+
+plates <- c("v195","v197","v199","v200","v202")
+
+# ── 1. anotaciones ────────────────────────────────────────────────────────────
+df195        <- read.csv("plate195/df.195.split.csv")
+annot197_map <- read.xlsx("annot197.xlsx")
+annot199_map <- read.xlsx("annot199.xlsx")
+annot200_map <- read.xlsx("annot200.xlsx")
+annot202_map <- read.xlsx("annot202.xlsx")
+
+annots <- list(
+    v195 = df195,
+    v197 = annot197_map,
+    v199 = annot199_map,
+    v200 = annot200_map,
+    v202 = annot202_map
+)
+
+# ── 2. cargar CNV predictions por célula (cells mode) ────────────────────────
+cnv_cells <- lapply(plates, function(p) {
+    f <- list.files(glue("infercnv/results_{p}_cells"),
+                     pattern="pred_cnv_regions", full.names=TRUE)
+    if (length(f)==0) { cat("Missing CNV file:", p, "\n"); return(NULL) }
+    fread(f[1]) %>% mutate(plate=p)
+}) %>% bind_rows()
+
+cnv_cells <- cnv_cells %>%
+    mutate(
+        condition = ifelse(grepl("NT_Control|NT_control", cell_group_name),
+                          "Control", "Lagging"),
+        cnv_type  = case_when(
+            state %in% c(1,2) ~ "Loss",
+            state == 3        ~ "Neutral",
+            state %in% c(4,5,6) ~ "Gain"
+        ),
+        chr = factor(chr, levels=paste0("chr", c(1:22,"X")))
+    ) %>% filter(cnv_type != "Neutral")
+
+cat("cnv_cells loaded:", nrow(cnv_cells), "rows\n")
+
+# ── 3. cargar matrices de expresión inferCNV final ───────────────────────────
+get_expr_matrix_cells <- function(plate) {
+    f <- glue("infercnv/results_{plate}_cells/run.final.infercnv_obj")
+    if (!file.exists(f)) { cat("Missing:", plate, "\n"); return(NULL) }
+    obj <- readRDS(f)
+    cat(plate, "- dim:", dim(obj@expr.data), "\n")
+    obj@expr.data
+}
+mats_cells <- lapply(plates, get_expr_matrix_cells)
+names(mats_cells) <- plates
+
+common_genes <- Reduce(intersect, lapply(mats_cells, rownames))
+cat("Common genes:", length(common_genes), "\n")
+
+# ── 4. construir matrices combinadas Control / Lagging ───────────────────────
+prep_mat_cells <- function(plate, mat, annot, condition_filter) {
+    m <- mat[common_genes, ]
+    annot_df <- annot %>%
+        mutate(condition = ifelse(grepl("NT_Control|NT_control", celltype),
+                                  "Control", "Lagging"))
+    cells <- annot_df %>% filter(condition==condition_filter) %>% pull(celltype)
+    cells <- intersect(cells, colnames(m))
+    if (length(cells)==0) return(NULL)
+    t(m[, cells])
+}
+
+make_combined_cells <- function(condition_filter) {
+    do.call(rbind, lapply(plates, function(p) {
+        m <- prep_mat_cells(p, mats_cells[[p]], annots[[p]], condition_filter)
+        if (is.null(m)) return(NULL)
+        rownames(m) <- paste0(p, "_", rownames(m))
+        m
+    }))
+}
+
+make_plate_vec_cells <- function(condition_filter) {
+    do.call(c, lapply(plates, function(p) {
+        annot_df <- annots[[p]] %>%
+            mutate(condition = ifelse(grepl("NT_Control|NT_control", celltype),
+                                     "Control", "Lagging"))
+        cells <- annot_df %>% filter(condition==condition_filter) %>% pull(celltype)
+        cells <- intersect(cells, colnames(mats_cells[[p]]))
+        rep(p, length(cells))
+    }))
+}
+
+mat_ctrl   <- make_combined_cells("Control")
+mat_lag    <- make_combined_cells("Lagging")
+plate_ctrl <- make_plate_vec_cells("Control")
+plate_lag  <- make_plate_vec_cells("Lagging")
+
+cat("Control:", dim(mat_ctrl), "\n")
+cat("Lagging:", dim(mat_lag), "\n")
+
+# ── 5. ordenar genes por cromosoma ───────────────────────────────────────────
+gene_pos <- fread("hg38_gencode_v27.txt", fill=TRUE,
+                  col.names=c("gene","chr","start","end","extra"))
+chr_order    <- paste0("chr", c(1:22,"X"))
+col_genes    <- colnames(mat_ctrl)
+gene_chr     <- gene_pos$chr[match(col_genes, gene_pos$gene)]
+gene_start   <- gene_pos$start[match(col_genes, gene_pos$gene)]
+gene_chr_fac <- factor(gene_chr, levels=chr_order)
+gene_ord_idx <- order(gene_chr_fac, gene_start, na.last=TRUE)
+
+mat_ctrl_ord     <- mat_ctrl[, gene_ord_idx]
+mat_lag_ord      <- mat_lag[,  gene_ord_idx]
+gene_chr_ord     <- gene_chr[gene_ord_idx]
+gene_chr_fac_ord <- factor(gene_chr_ord, levels=chr_order)
+
+cat("\n✓ Environment ready: cnv_cells, mat_ctrl_ord, mat_lag_ord,\n")
+cat("  plate_ctrl, plate_lag, gene_chr_fac_ord\n")
+cat("\nNow run: source('patient_grouped_figures.R')\n")
+
+
+########################################################################
+
+#!/usr/bin/env Rscript
+# annotated_heatmap_v199.R
+# Heatmaps anotados (Control/Lagging) con cromosomas en eje X
+# Outputs: PNG, PDF, SVG
+#
+# source("annotated_heatmap_v199.R") desde R
+
+library(data.table)
+library(dplyr)
+library(ggplot2)
+library(openxlsx)
+library(glue)
+library(pheatmap)
+library(RColorBrewer)
+library(grid)
+library(numbat)   # para gtf_hg38
+
+setwd("~/LABMEMBERS/TSAIYING")
+
+# ── parámetros ────────────────────────────────────────────────────────────────
+OUT_DIR <- "numbat/results/v199/heatmaps"
+PLATE   <- "v199"
+dir.create(OUT_DIR, showWarnings = FALSE, recursive = TRUE)
+
+# ── función para guardar pheatmap en PNG + PDF + SVG ─────────────────────────
+save_pheatmap <- function(ph, prefix, width = 14, height = 8) {
+    for (ext in c("png", "pdf", "svg")) {
+        f <- paste0(prefix, ".", ext)
+        if (ext == "png") {
+            png(f, width = width, height = height, units = "in", res = 250)
+        } else if (ext == "pdf") {
+            pdf(f, width = width, height = height)
+        } else {
+            svg(f, width = width, height = height)
+        }
+        grid.newpage()
+        grid.draw(ph$gtable)
+        dev.off()
+    }
+    cat("  Guardado:", basename(prefix), "(PNG/PDF/SVG)\n")
+}
+
+# ── cargar datos ──────────────────────────────────────────────────────────────
+cat("Cargando datos...\n")
+
+hc   <- readRDS("numbat/results/v199/hc.rds")
+gexp <- fread("numbat/results/v199/gexp_roll_wide.tsv.gz") %>% as.data.frame()
+rownames(gexp) <- gexp$cell
+gexp$cell <- NULL
+gexp_mat  <- as.matrix(gexp)
+
+annot199 <- read.xlsx("annot199.xlsx")
+annot_df <- annot199 %>%
+    mutate(condition = ifelse(grepl("NT_Control", celltype), "Control", "Lagging")) %>%
+    select(cellbc, condition)
+
+# ── preparar columnas con anotación de cromosomas ─────────────────────────────
+cat("Preparando anotación de cromosomas...\n")
+
+gtf <- as.data.frame(gtf_hg38)
+
+# los nombres de columna de gexp son genes — mapear a cromosoma
+gene_chrom <- gtf %>%
+    select(gene, CHROM) %>%
+    distinct(gene, .keep_all = TRUE) %>%
+    mutate(CHROM = as.integer(as.character(CHROM)))
+
+col_genes <- colnames(gexp_mat)
+col_chrom <- gene_chrom$CHROM[match(col_genes, gene_chrom$gene)]
+
+# anotación de columnas (cromosomas)
+annot_col <- data.frame(
+    chromosome = paste0("chr", col_chrom),
+    row.names  = col_genes
+)
+annot_col$chromosome[is.na(col_chrom)] <- "chrX"
+
+# colores por cromosoma (alternando dos colores para legibilidad)
+chrom_levels <- paste0("chr", c(1:22, "X"))
+chrom_colors <- rep(c("#AAAAAA", "#DDDDDD"), length.out = length(chrom_levels))
+names(chrom_colors) <- chrom_levels
+
+# gaps entre cromosomas
+chrom_vec   <- col_chrom
+gaps_col    <- which(diff(chrom_vec) != 0)
+
+# ── orden de células y matriz clipeada ────────────────────────────────────────
+cell_order   <- hc$labels[hc$order]
+cells_in_mat <- intersect(cell_order, rownames(gexp_mat))
+gexp_clip    <- pmin(pmax(gexp_mat[cells_in_mat, ], -2), 2)
+
+annot_row <- annot_df %>%
+    filter(cellbc %in% cells_in_mat) %>%
+    as.data.frame()
+rownames(annot_row) <- annot_row$cellbc
+annot_row$cellbc <- NULL
+
+annot_colors <- list(
+    condition  = c(Control = "#4E79A7", Lagging = "#F28E2B"),
+    chromosome = chrom_colors
+)
+
+expr_colors <- colorRampPalette(rev(brewer.pal(11, "RdBu")))(100)
+
+# ── HEATMAP 1: todos juntos ───────────────────────────────────────────────────
+cat("Generando heatmap completo...\n")
+
+ph_all <- pheatmap(
+    gexp_clip,
+    cluster_rows      = TRUE,
+    cluster_cols      = FALSE,
+    show_rownames     = FALSE,
+    show_colnames     = FALSE,
+    annotation_row    = annot_row,
+    annotation_col    = annot_col,
+    annotation_colors = annot_colors,
+    gaps_col          = gaps_col,
+    color             = expr_colors,
+    border_color      = NA,
+    fontsize          = 8,
+    main              = glue("Plate {PLATE} — Expression CNV profile (n={nrow(gexp_clip)} cells)"),
+    silent            = TRUE
+)
+
+save_pheatmap(ph_all, glue("{OUT_DIR}/{PLATE}_all_annotated"), width = 16, height = 9)
+
+# ── HEATMAP 2: Control vs Lagging con gap ────────────────────────────────────
+cat("Generando heatmap Control vs Lagging...\n")
+
+ctrl_cells <- annot_df %>% filter(condition == "Control") %>% pull(cellbc)
+lag_cells  <- annot_df %>% filter(condition == "Lagging") %>% pull(cellbc)
+
+ctrl_ordered <- intersect(cell_order, ctrl_cells)
+lag_ordered  <- intersect(cell_order, lag_cells)
+cells_split  <- c(ctrl_ordered, lag_ordered)
+
+ph_split <- pheatmap(
+    gexp_clip[cells_split, ],
+    cluster_rows      = FALSE,
+    cluster_cols      = FALSE,
+    show_rownames     = FALSE,
+    show_colnames     = FALSE,
+    annotation_row    = annot_row[cells_split, , drop=FALSE],
+    annotation_col    = annot_col,
+    annotation_colors = annot_colors,
+    gaps_row          = length(ctrl_ordered),
+    gaps_col          = gaps_col,
+    color             = expr_colors,
+    border_color      = NA,
+    fontsize          = 8,
+    main              = glue("Plate {PLATE} — Control vs Lagging"),
+    silent            = TRUE
+)
+
+save_pheatmap(ph_split, glue("{OUT_DIR}/{PLATE}_Control_vs_Lagging"), width = 16, height = 9)
+
+# ── HEATMAP 3: solo Control ───────────────────────────────────────────────────
+cat("Generando heatmap Control...\n")
+
+ctrl_in_mat <- intersect(ctrl_ordered, rownames(gexp_clip))
+if (length(ctrl_in_mat) > 1) {
+    ph_ctrl <- pheatmap(
+        gexp_clip[ctrl_in_mat, ],
+        cluster_rows      = TRUE,
+        cluster_cols      = FALSE,
+        show_rownames     = FALSE,
+        show_colnames     = FALSE,
+        annotation_row    = annot_row[ctrl_in_mat, , drop=FALSE],
+        annotation_col    = annot_col,
+        annotation_colors = annot_colors,
+        gaps_col          = gaps_col,
+        color             = expr_colors,
+        border_color      = NA,
+        fontsize          = 8,
+        main              = glue("Plate {PLATE} — Control only (n={length(ctrl_in_mat)})"),
+        silent            = TRUE
+    )
+    save_pheatmap(ph_ctrl, glue("{OUT_DIR}/{PLATE}_Control_only"), width = 16, height = 7)
+}
+
+# ── HEATMAP 4: solo Lagging ───────────────────────────────────────────────────
+cat("Generando heatmap Lagging...\n")
+
+lag_in_mat <- intersect(lag_ordered, rownames(gexp_clip))
+if (length(lag_in_mat) > 1) {
+    ph_lag <- pheatmap(
+        gexp_clip[lag_in_mat, ],
+        cluster_rows      = TRUE,
+        cluster_cols      = FALSE,
+        show_rownames     = FALSE,
+        show_colnames     = FALSE,
+        annotation_row    = annot_row[lag_in_mat, , drop=FALSE],
+        annotation_col    = annot_col,
+        annotation_colors = annot_colors,
+        gaps_col          = gaps_col,
+        color             = expr_colors,
+        border_color      = NA,
+        fontsize          = 8,
+        main              = glue("Plate {PLATE} — Lagging only (n={length(lag_in_mat)})"),
+        silent            = TRUE
+    )
+    save_pheatmap(ph_lag, glue("{OUT_DIR}/{PLATE}_Lagging_only"), width = 16, height = 7)
+}
+
+cat("\n✓ Heatmaps guardados en:", OUT_DIR, "\n")
+list.files(OUT_DIR) %>% paste(collapse="\n") %>% cat("\n")
+
+################################################################################################
