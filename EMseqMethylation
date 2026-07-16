@@ -1,0 +1,459 @@
+aria Teresa Lopez Cascales
+
+###########################################
+### EMSEQ pipeline ########################
+###########################################
+
+Script for processing EMseq data and report results. 
+
+(MP Chien Lab)
+
+
+
+#############################################
+#### Jolinda part (Mathijs Sanders) (I have already performed trimming for you). 
+#############################################
+#### Below I have put down the steps I performed with bismark. Attached is the R script (Methrix.R) that I used for the analysis. 
+#### In the output files of Methrix I see the mean/median genome-wide methylation and genome-wide depth of coverage (see attached example).
+
+# 1. Read trimming  
+
+ls *_R1_001.fastq.gz | sed 's:_R1_001\.fastq\.gz::' | xargs -n1 -P8 -I {} bash -c '/tools/trim_galore/trim_galore --paired -illumina {}_R1_001.fastq.gz {}_R2_001.fastq.gz --basename {} -o /work/demux/221129_A00383_0350_BH5MH5DSX5/MethylSeq_WGS_Pilot/fastq_trimmed --stringency 5 --cores 10 --gzip'
+
+## Mayte note: I supposed that there are the files PROCESSED that we have. 
+
+#######################################
+#### Jolinda script (Mathijs Sanders)
+#######################################
+###  [2.1] Bismark read alignment step
+
+for f in *R1*.fastq.gz; do echo "bismark --genome /genomes/homo_sapiens/hg19/bismark -p 5 --parallel 4 --local --output_dir /work/demux/221129_A00383_0350_BH5MH5DSX5/MethylSeq_WGS_Pilot/bismark_alignment -1 ${f} -2 ${f/R1/R2}"; done | xargs -n1 -P5 -I{} bash -c '{}'
+
+#### [2.2] Bismark Deduplication Step
+
+for f in *.bam; do output_file=${f/_bismark_bt2_pe.bam/}; echo "deduplicate_bismark --paired --outfile ${output_file} --output_dir /work/demux/221129_A00383_0350_BH5MH5DSX5/MethylSeq_WGS_Pilot/bismark_deduplication --bam ${f}"; done | xargs -n1 -P24 -I{} bash -c '{}'
+
+#### [2.3] Bismark methylation extractor
+
+for f in *.deduplicated.bam; do echo "bismark_methylation_extractor --paired-end --no_overlap --ignore_r2 2 --output /work/demux/221129_A00383_0350_BH5MH5DSX5/MethylSeq_WGS_Pilot/bismark_methylation_extractor --gzip --parallel 2 --bedGraph --cytosine_report --genome_folder /genomes/homo_sapiens/hg19/bismark ${f}"; done | xargs -n1 -P24 -I{} bash -c '{}'
+
+#### [2.4] The Bismark HTML Processing Report
+
+for f in *R1*.fastq.gz; do echo "bismark2report --dir /work/demux/221129_A00383_0350_BH5MH5DSX5/MethylSeq_WGS_Pilot/bismark2report --alignment_report /work/demux/221129_A00383_0350_BH5MH5DSX5/MethylSeq_WGS_Pilot/bismark_alignment/${f/.fastq.gz/_bismark_bt2_PE_report.txt} --dedup_report /work/demux/221129_A00383_0350_BH5MH5DSX5/MethylSeq_WGS_Pilot/bismark_deduplication/${f/.fastq.gz/_bismark_bt2_pe.deduplication_report.txt} --splitting_report /work/demux/221129_A00383_0350_BH5MH5DSX5/MethylSeq_WGS_Pilot/bismark_methylation_extractor/${f/.fastq.gz/.deduplicated_splitting_report.txt} --mbias_report /work/demux/221129_A00383_0350_BH5MH5DSX5/MethylSeq_WGS_Pilot/bismark_methylation_extractor/${f/.fastq.gz/.deduplicated.M-bias.txt}"; done | xargs -n1 -P24 -I{} bash -c '{}'
+
+#######################################
+###########################################
+ 
+## 1. First, the genome of interest needs to be bisulfite converted and indexed to allow Bowtie alignments.
+
+## 2. Bismark read alignment step.
+
+## 3. Bismark methylation extractor.
+
+##############################
+### step[1]. Genome preparation
+##############################
+# -> PLEASE NOTE that Bowtie 2 and HISAT2 indexes are not compatible to alignment with Bisulfito sequences.
+# -> Once both C->T and G->A genome indices have been created you do not need to use the genome preparation script again (unless you want to align against a different genome...).
+# -> Please be aware that this process can - depending on genome size - take several hours!
+
+# -> Index we have: ("Homo_sapiens.GRCh38.dna.primary_assembly.fa")
+
+# -> This script needs to be run only once to prepare the genome of interest for bisulfite alignments. 
+# -> You need to specify a directory containing the genome you want to align your reads against (Fasta format .fa) 
+# -> Bismark will create two individual folders within this directory	
+		# - folder one:  for a C->T converted genome 
+		# - folder two:  for the G->A converted genome.   
+# -> After creating C->T and G->A versions of the genome they will be indexed in parallel using the indexer bowtie2-build 
+
+## ********  USAGE: 
+perl bismark_genome_preparation ./genome_bismark_GRC38/
+## ********
+
+#####   Writing bisulfite genomes out into a single MFA (multi FastA) file
+#####  Bisulfite Genome Indexer version v0.24.2 (last modified: 19 May 2022)
+##### Step I - Prepare genome folders - completed
+##### Step II - Genome bisulfite conversions - completed
+##### Bismark Genome Preparation - Step III: Launching the Bowtie 2 indexer
+
+# Total time for backward call to driver() for mirror index: 00:23:37
+# Parallel genome indexing complete. Enjoy!
+
+##############################
+### step[2]. Alignment
+##############################
+
+#For each sequence file or each set of paired-end sequence files, Bismark produces:
+	#  one alignment and methylation call output file 
+	#  report file detailing alignment and methylation call statistics for your information and record keeping.
+	
+# This step represents the actual bisulfite alignment and methylation calling part. Bismark requires the user to specify only two things:
+
+   #  The directory containing the genome of interest. This folder must contain:
+   	# the unmodified genome (as .fa or .fasta files) 
+   	# two bisulfite genome subdirectories which were generated in the Bismark Genome Preparations step (step[1])
+   # The sequence file(s) to be analysed (in either FastQ or FastA format).
+
+## ********  USAGE: 
+perl bismark --genome ./genome_bismark_GRC38/ -p 5 --parallel 16 --local --output_dir ./bismark_alignment -1 GC_ctrl_batch1_R1.fastq.gz -2 GC_ctrl_batch1_R2.fastq.gz
+## ********
+
+# Bowtie 2 seems to be working fine (tested command 'bowtie2 --version' [2.4.4])
+# Output format is BAM (default)
+# Alignments will be written out in BAM format. Samtools found here: '/home/lopez_cascales/miniconda3/bin/samtools'
+# Reference genome folder provided is ./genome_bismark_GRC38/	(absolute path is '/media/lopez_cascales/DATA1/EMseq_micronuclei/Bismark-master/genome_bismark_GRC38/)'
+# FastQ format assumed (by default)
+# Attention: early reports suggested that high values of -p  to have diminishing returns. Please test different values using a small subset of data for your hardware setting.
+# Each Bowtie 2 instance is going to be run with 5 threads. Please monitor performance closely and tune down if necessary!
+
+# Input files to be analysed (in current folder '/media/lopez_cascales/DATA1/EMseq_micronuclei/Bismark-master'):
+#     GC_ctrl_batch1_R1.fastq.gz
+#     GC_ctrl_batch1_R2.fastq.gz
+
+Final Alignment report
+======================
+Sequence pairs analysed in total:	305630603
+Number of paired-end alignments with a unique best hit:	199372346
+Mapping efficiency:	65.2%
+
+Sequence pairs with no alignments under any condition:	94532270
+Sequence pairs did not map uniquely:	11725987
+Sequence pairs which were discarded because genomic sequence could not be extracted:	4124
+
+Number of sequence pairs with unique best (first) alignment came from the bowtie output:
+CT/GA/CT:	99563861	((converted) top strand)
+GA/CT/CT:	0	(complementary to (converted) top strand)
+GA/CT/GA:	0	(complementary to (converted) bottom strand)
+CT/GA/GA:	99804361	((converted) bottom strand)
+
+Number of alignments to (merely theoretical) complementary strands being rejected in total:	0
+
+Final Cytosine Methylation Report
+=================================
+Total number of C's analysed:	9772482334
+
+Total methylated C's in CpG context:	317525668
+Total methylated C's in CHG context:	24368949
+Total methylated C's in CHH context:	102609007
+Total methylated C's in Unknown context:	3775077
+
+Total unmethylated C's in CpG context:	250408306
+Total unmethylated C's in CHG context:	2124584199
+Total unmethylated C's in CHH context:	6952986205
+Total unmethylated C's in Unknown context:	92621401
+
+C methylated in CpG context:	55.9%
+C methylated in CHG context:	1.1%
+C methylated in CHH context:	1.5%
+C methylated in Unknown context (CN or CHN):	3.9%
+
+
+### IMPORTANT: Bismark completed in 0d 11h 8m 4s (only 1 sample)
+### IMPORTANT: We need a lot of free space for this step. Only one sample can need more that 1 TB to process the data. 
+
+# Library is assumed to be strand-specific (directional), alignments to strands complementary to the original top or bottom strands will be ignored (i.e. not performed!)
+# Created output directory ./bismark_alignment/!
+
+# Output will be written into the directory: /media/lopez_cascales/DATA1/EMseq_micronuclei/Bismark-master/bismark_alignment/
+# Summary of all aligner options:	-q --local --score-min G,20,8 -p 5 --reorder --ignore-quals --no-mixed --no-discordant --dovetail --maxins 500
+# Running Bismark Parallel version. Number of parallel instances to be spawned: 16
+
+perl bismark --genome ./genome_bismark_GRC38/ -p 5 --parallel 16 --local --output_dir ./bismark_alignment -1 GC_ctrl_batch2_R1.fastq.gz -2 GC_ctrl_batch2_R2.fastq.gz
+
+Final Alignment report
+======================
+Sequence pairs analysed in total:	127361657
+Number of paired-end alignments with a unique best hit:	110105383
+Mapping efficiency:	86.5%
+
+Sequence pairs with no alignments under any condition:	8378702
+Sequence pairs did not map uniquely:	8877572
+Sequence pairs which were discarded because genomic sequence could not be extracted:	1053
+
+Number of sequence pairs with unique best (first) alignment came from the bowtie output:
+CT/GA/CT:	55042712	((converted) top strand)
+GA/CT/CT:	0	(complementary to (converted) top strand)
+GA/CT/GA:	0	(complementary to (converted) bottom strand)
+CT/GA/GA:	55061618	((converted) bottom strand)
+
+Number of alignments to (merely theoretical) complementary strands being rejected in total:	0
+
+Final Cytosine Methylation Report
+=================================
+Total number of C's analysed:	5501635573
+
+Total methylated C's in CpG context:	140014509
+Total methylated C's in CHG context:	5484439
+Total methylated C's in CHH context:	18689151
+Total methylated C's in Unknown context:	432501
+
+Total unmethylated C's in CpG context:	139522037
+Total unmethylated C's in CHG context:	1133026348
+Total unmethylated C's in CHH context:	4064899089
+Total unmethylated C's in Unknown context:	11237313
+
+C methylated in CpG context:	50.1%
+C methylated in CHG context:	0.5%
+C methylated in CHH context:	0.5%
+C methylated in Unknown context (CN or CHN):	3.7%
+
+
+Deleting temporary report files...
+GC_ctrl_batch2_R1.fastq.gz.temp.1_bismark_bt2_PE_report.txt	GC_ctrl_batch2_R1.fastq.gz.temp.2_bismark_bt2_PE_report.txt	GC_ctrl_batch2_R1.fastq.gz.temp.3_bismark_bt2_PE_report.txt	GC_ctrl_batch2_R1.fastq.gz.temp.4_bismark_bt2_PE_report.txt	GC_ctrl_batch2_R1.fastq.gz.temp.5_bismark_bt2_PE_report.txt	GC_ctrl_batch2_R1.fastq.gz.temp.6_bismark_bt2_PE_report.txt	GC_ctrl_batch2_R1.fastq.gz.temp.7_bismark_bt2_PE_report.txt	GC_ctrl_batch2_R1.fastq.gz.temp.8_bismark_bt2_PE_report.txt	GC_ctrl_batch2_R1.fastq.gz.temp.9_bismark_bt2_PE_report.txt	GC_ctrl_batch2_R1.fastq.gz.temp.10_bismark_bt2_PE_report.txt	GC_ctrl_batch2_R1.fastq.gz.temp.11_bismark_bt2_PE_report.txt	GC_ctrl_batch2_R1.fastq.gz.temp.12_bismark_bt2_PE_report.txt	GC_ctrl_batch2_R1.fastq.gz.temp.13_bismark_bt2_PE_report.txt	GC_ctrl_batch2_R1.fastq.gz.temp.14_bismark_bt2_PE_report.txt	GC_ctrl_batch2_R1.fastq.gz.temp.15_bismark_bt2_PE_report.txt	GC_ctrl_batch2_R1.fastq.gz.temp.16_bismark_bt2_PE_report.txt
+
+Bismark completed in 0d 4h 7m 17s
+
+====================
+Bismark run complete
+====================
+
+
+perl bismark --genome ./genome_bismark_GRC38/ -p 5 --parallel 16 --local --output_dir ./bismark_alignment -1 GC_lag1_batch2_R1.fastq.gz -2 GC_lag1_batch2_R2.fastq.gz
+
+Final Alignment report
+======================
+Sequence pairs analysed in total:	90156963
+Number of paired-end alignments with a unique best hit:	72912200
+Mapping efficiency:	80.9%
+
+Sequence pairs with no alignments under any condition:	10707937
+Sequence pairs did not map uniquely:	6536826
+Sequence pairs which were discarded because genomic sequence could not be extracted:	853
+
+Number of sequence pairs with unique best (first) alignment came from the bowtie output:
+CT/GA/CT:	36452998	((converted) top strand)
+GA/CT/CT:	0	(complementary to (converted) top strand)
+GA/CT/GA:	0	(complementary to (converted) bottom strand)
+CT/GA/GA:	36458349	((converted) bottom strand)
+
+Number of alignments to (merely theoretical) complementary strands being rejected in total:	0
+
+Final Cytosine Methylation Report
+=================================
+Total number of C's analysed:	3944026269
+
+Total methylated C's in CpG context:	132075728
+Total methylated C's in CHG context:	6422848
+Total methylated C's in CHH context:	21604344
+Total methylated C's in Unknown context:	662972
+
+Total unmethylated C's in CpG context:	131110390
+Total unmethylated C's in CHG context:	851430545
+Total unmethylated C's in CHH context:	2801382414
+Total unmethylated C's in Unknown context:	15546111
+
+C methylated in CpG context:	50.2%
+C methylated in CHG context:	0.7%
+C methylated in CHH context:	0.8%
+C methylated in Unknown context (CN or CHN):	4.1%
+
+
+Deleting temporary report files...
+GC_lag1_batch2_R1.fastq.gz.temp.1_bismark_bt2_PE_report.txt	GC_lag1_batch2_R1.fastq.gz.temp.2_bismark_bt2_PE_report.txt	GC_lag1_batch2_R1.fastq.gz.temp.3_bismark_bt2_PE_report.txt	GC_lag1_batch2_R1.fastq.gz.temp.4_bismark_bt2_PE_report.txt	GC_lag1_batch2_R1.fastq.gz.temp.5_bismark_bt2_PE_report.txt	GC_lag1_batch2_R1.fastq.gz.temp.6_bismark_bt2_PE_report.txt	GC_lag1_batch2_R1.fastq.gz.temp.7_bismark_bt2_PE_report.txt	GC_lag1_batch2_R1.fastq.gz.temp.8_bismark_bt2_PE_report.txt	GC_lag1_batch2_R1.fastq.gz.temp.9_bismark_bt2_PE_report.txt	GC_lag1_batch2_R1.fastq.gz.temp.10_bismark_bt2_PE_report.txt	GC_lag1_batch2_R1.fastq.gz.temp.11_bismark_bt2_PE_report.txt	GC_lag1_batch2_R1.fastq.gz.temp.12_bismark_bt2_PE_report.txt	GC_lag1_batch2_R1.fastq.gz.temp.13_bismark_bt2_PE_report.txt	GC_lag1_batch2_R1.fastq.gz.temp.14_bismark_bt2_PE_report.txt	GC_lag1_batch2_R1.fastq.gz.temp.15_bismark_bt2_PE_report.txt	GC_lag1_batch2_R1.fastq.gz.temp.16_bismark_bt2_PE_report.txt	
+
+Bismark completed in 0d 2h 58m 36s
+
+
+
+
+perl bismark --genome ./genome_bismark_GRC38/ -p 5 --parallel 16 --local --output_dir ./bismark_alignment -1 lag2_batch2_R1.fastq.gz -2 lag2_batch2_R2.fastq.gz
+
+Final Alignment report
+======================
+Sequence pairs analysed in total:	74162047
+Number of paired-end alignments with a unique best hit:	58103200
+Mapping efficiency:	78.3%
+
+Sequence pairs with no alignments under any condition:	10668928
+Sequence pairs did not map uniquely:	5389919
+Sequence pairs which were discarded because genomic sequence could not be extracted:	918
+
+Number of sequence pairs with unique best (first) alignment came from the bowtie output:
+CT/GA/CT:	29027797	((converted) top strand)
+GA/CT/CT:	0	(complementary to (converted) top strand)
+GA/CT/GA:	0	(complementary to (converted) bottom strand)
+CT/GA/GA:	29074485	((converted) bottom strand)
+
+Number of alignments to (merely theoretical) complementary strands being rejected in total:	0
+
+Final Cytosine Methylation Report
+=================================
+Total number of C's analysed:	2811791531
+
+Total methylated C's in CpG context:	82691148
+Total methylated C's in CHG context:	5631881
+Total methylated C's in CHH context:	20155974
+Total methylated C's in Unknown context:	799540
+
+Total unmethylated C's in CpG context:	101401449
+Total unmethylated C's in CHG context:	611300330
+Total unmethylated C's in CHH context:	1990610749
+Total unmethylated C's in Unknown context:	21908078
+
+C methylated in CpG context:	44.9%
+C methylated in CHG context:	0.9%
+C methylated in CHH context:	1.0%
+C methylated in Unknown context (CN or CHN):	3.5%
+
+
+
+
+perl bismark --genome ./genome_bismark_GRC38/ -p 5 --parallel 16 --local --output_dir ./bismark_alignment -1 lag3_batch2_R1.fastq.gz -2 lag3_batch2_R2.fastq.gz
+
+Final Alignment report
+======================
+Sequence pairs analysed in total:	124955466
+Number of paired-end alignments with a unique best hit:	97762255
+Mapping efficiency:	78.2%
+
+Sequence pairs with no alignments under any condition:	18817476
+Sequence pairs did not map uniquely:	8375735
+Sequence pairs which were discarded because genomic sequence could not be extracted:	1392
+
+Number of sequence pairs with unique best (first) alignment came from the bowtie output:
+CT/GA/CT:	48849744	((converted) top strand)
+GA/CT/CT:	0	(complementary to (converted) top strand)
+GA/CT/GA:	0	(complementary to (converted) bottom strand)
+CT/GA/GA:	48911119	((converted) bottom strand)
+
+Number of alignments to (merely theoretical) complementary strands being rejected in total:	0
+
+Final Cytosine Methylation Report
+=================================
+Total number of C's analysed:	4807445810
+
+Total methylated C's in CpG context:	148957374
+Total methylated C's in CHG context:	11140718
+Total methylated C's in CHH context:	41479606
+Total methylated C's in Unknown context:	1321479
+
+Total unmethylated C's in CpG context:	154026945
+Total unmethylated C's in CHG context:	1033885130
+Total unmethylated C's in CHH context:	3417956037
+Total unmethylated C's in Unknown context:	33345953
+
+C methylated in CpG context:	49.2%
+C methylated in CHG context:	1.1%
+C methylated in CHH context:	1.2%
+C methylated in Unknown context (CN or CHN):	3.8%
+
+
+Deleting temporary report files...
+GC_lag3_batch2_R1.fastq.gz.temp.1_bismark_bt2_PE_report.txt	GC_lag3_batch2_R1.fastq.gz.temp.2_bismark_bt2_PE_report.txt	GC_lag3_batch2_R1.fastq.gz.temp.3_bismark_bt2_PE_report.txt	GC_lag3_batch2_R1.fastq.gz.temp.4_bismark_bt2_PE_report.txt	GC_lag3_batch2_R1.fastq.gz.temp.5_bismark_bt2_PE_report.txt	GC_lag3_batch2_R1.fastq.gz.temp.6_bismark_bt2_PE_report.txt	GC_lag3_batch2_R1.fastq.gz.temp.7_bismark_bt2_PE_report.txt	GC_lag3_batch2_R1.fastq.gz.temp.8_bismark_bt2_PE_report.txt	GC_lag3_batch2_R1.fastq.gz.temp.9_bismark_bt2_PE_report.txt	GC_lag3_batch2_R1.fastq.gz.temp.10_bismark_bt2_PE_report.txt	GC_lag3_batch2_R1.fastq.gz.temp.11_bismark_bt2_PE_report.txt	GC_lag3_batch2_R1.fastq.gz.temp.12_bismark_bt2_PE_report.txt	GC_lag3_batch2_R1.fastq.gz.temp.13_bismark_bt2_PE_report.txt	GC_lag3_batch2_R1.fastq.gz.temp.14_bismark_bt2_PE_report.txt	GC_lag3_batch2_R1.fastq.gz.temp.15_bismark_bt2_PE_report.txt	GC_lag3_batch2_R1.fastq.gz.temp.16_bismark_bt2_PE_report.txt
+
+Bismark completed in 0d 4h 3m 29s
+
+#### [2.2] Bismark Deduplication Step
+## generate a folder called "bismark_deduplication"
+
+for f in *.bam; do output_file=${f/_bismark_bt2_pe.bam/}; echo "perl deduplicate_bismark --paired --outfile ${output_file} --output_dir ./bismark_deduplication --bam ${f}"; done | xargs -n1 -P24 -I{} bash -c '{}'
+
+Total number of alignments analysed in GC_lag2_batch2_R1_bismark_bt2_pe.bam:	58102282
+Total number duplicated alignments removed:	21553025 (37.09%)
+Duplicated alignments were found at:	13300923 different position(s)
+
+Total count of deduplicated leftover sequences: 36549257 (62.91% of total)
+
+
+Total number of alignments analysed in GC_lag1_batch2_R1_bismark_bt2_pe.bam:	72911347
+Total number duplicated alignments removed:	30258943 (41.50%)
+Duplicated alignments were found at:	17642299 different position(s)
+
+Total count of deduplicated leftover sequences: 42652404 (58.50% of total)
+
+
+Total number of alignments analysed in GC_lag3_batch2_R1_bismark_bt2_pe.bam:	97760863
+Total number duplicated alignments removed:	37502725 (38.36%)
+Duplicated alignments were found at:	22718202 different position(s)
+
+Total count of deduplicated leftover sequences: 60258138 (61.64% of total)
+
+
+Total number of alignments analysed in GC_ctrl_batch2_R1_bismark_bt2_pe.bam:	110104330
+Total number duplicated alignments removed:	35411172 (32.16%)
+Duplicated alignments were found at:	24005560 different position(s)
+
+Total count of deduplicated leftover sequences: 74693158 (67.84% of total)
+
+
+
+Total number of alignments analysed in GC_ctrl_batch1_R1_bismark_bt2_pe.bam:	199368222
+Total number duplicated alignments removed:	63221412 (31.71%)
+Duplicated alignments were found at:	42534649 different position(s)
+
+Total count of deduplicated leftover sequences: 136146810 (68.29% of total)
+
+
+
+#### [2.3] Bismark methylation extractor
+
+for f in *.deduplicated.bam; do echo "perl bismark_methylation_extractor --paired-end --no_overlap --ignore_r2 2 --output ./bismark_methylation_extractor1 --gzip --parallel 2 --bedGraph --cytosine_report --genome_folder ./genome_bismark_GRC38 ${f}"; done | xargs -n1 -P24 -I{} bash -c '{}'
+
+
+It all depends on the options you used from Bismark. Here is the relevant information regarding your outputs from the docs:
+
+    Strand-specific methylation output files (default): As its default option, the bismark_methylation_extractor will produce a strand-specific output which will use the following abbreviations in the output file name to indicate the strand the alignment came from:
+
+    OT – original top strand CTOT – complementary to original top strand OB – original bottom strand CTOB – complementary to original bottom strand Methylation calls from OT and CTOT will be informative for cytosine methylation positions on the original top strand, calls from OB and CTOB will be informative for cytosine methylation positions on the original bottom strand. Please note that specifying the --directional (the default mode) option in the Bismark alignment step will not report any alignments to the CTOT or CTOB strands.
+
+    As cytosines can exist in any of three different sequence contexts (CpG, CHG or CHH) the bismark_methylation_extractor default output will consist of 12 individual output files per input file (CpG_OT_..., CpG_CTOT_..., CpG_OB_... etc.).
+
+    Context-dependent methylation output files (--comprehensive option): If strand-specific methylation is not of interest, all available methylation information can be pooled into a single context-dependent file (information from any of the four strands will be pooled). This will default to three output files (CpG-context, CHG-context and CHH-context), or result in 2 output files (CpG-context and Non-CpG-context) if --merge_non_CpG was selected (note that this can result in enormous file sizes for the non-CpG output).
+
+    Both strand-specific and context-dependent options can be combined with the --merge_non_CpG option.
+
+Thus, keep in mind that the use of --directional will have an effect on which strand information is kept. Further, what is likely happening here, is that you used the --pbat option since you are only seeing CTOT and CTOB outputs.
+
+Regarding non CG context, refer to the "Context-dependent methylation output files" / --comprehensive option. There are additional parameters you may consider for non-CG context (EDIT - to complement: unless you specified the option --CX from bismark_methylation_extractor, then your bedGraph should only have CpGs. If you do not specify this, but use --comprehensive, you can generate bedGraphs for the other contexts separately by using the bismark2bedGraph function).
+
+
+##### IMPORTANT: 'OT' is informative for the top strand, and 'OB' is informative for the bottom strand.
+
+I would be a little careful about using this strand discrimination in that way though, as this most likely something you would only want to look at strand specific methylation events (and I am not sure there are many reasons for wanting to do that...).
+
+Assuming you work in a mammalian system, you are probably going to look at CpG methylation only. A CG dinucleotide has one C at the top strand (OT), and another C at the bottom strand (OB), offset by 1 bp. 
+
+The first C would end up in the OT file, the second one on the OB file. Now most people consider a CpG dinucleotide to be a single unit of methylation information, rather than two separate ones. 
+So in practice I would recommend you go ahead and generate a coverage file from both CpG* context files (using bismark2bedGraph), and then continue to work any methylation data that overlaps your features of interest regardless of the strand it was found on. Does that make sense? Idk
+
+#### [2.4]
+bismark2bedGraph --buffer 10G --CX -o bismark2bedGraph_CpG_context CpG_context_*_bismark_bt2_pe.deduplicated.txt.gz
+bismark2bedGraph --buffer 10G --CX -o bismark2bedGraph_CHH_context CHH_context_*_R1_bismark_bt2_pe.deduplicated.txt.gz
+bismark2bedGraph --buffer 10G --CX -o bismark2bedGraph_CHG_context CHG_context_*_bismark_bt2_pe.deduplicated.txt.gz
+
+
+
+https://www.nature.com/articles/nmeth.1828
+understand the biases you should be looking out for and the Bismark website itself also offers a couple of sample HTML output files to which you could compare your results.
+
+https://academic.oup.com/bioinformatics/article/27/11/1571/216956
+To understand what CHG* etc. stand for, you'll find plenty of information in the Bismark publication and the Bismark user guide, that includes, for example, the following paragraph:
+
+    Bisulfite treatment of DNA and subsequent PCR amplification can give rise to four (bisulfite converted) strands for a given locus. Depending on the adapters used, BS-Seq libraries can be constructed in two different ways:
+
+        If a library is directional, only reads which are (bisulfite converted) versions of the original top strand (OT) or the original bottom strand (OB) will be sequenced. Even though the strands complementary to OT (CTOT) and OB (CTOB) are generated in the BS-PCR step they will not be sequenced as they carry the wrong kind of adapter at their 5’-end. By default, Bismark performs only 2 read alignments to the OT and OB strands, thereby ignoring alignments coming from the complementary strands as they should theoretically not be present in the BS-Seq library in question.
+        Alternatively, BS-Seq libraries can be constructed so that all four different strands generated in the BS-PCR can and will end up in the sequencing library with roughly the same likelihood. In this case all four strands (OT, CTOT, OB, CTOB) can produce valid alignments and the library is called non- directional. Specifying --non_directional instructs Bismark to use all four alignment outputs.
+
+    To summarise again: alignments to the original top strand or to the strand complementary to the original top strand (OT and CTOT) will both yield methylation information for cytosines on the top strand. Alignments to the original bottom strand or to the strand complementary to the original bottom strand (OB and CTOB) will both yield methylation information for cytosines on the bottom strand, i.e. they will appear to yield methylation information for G positions on the top strand of the reference genome.
+
+Once you're confident you understand the output of Bismark and the quality of your data, you may want to check out packages for downstream analyses, such as methylKit. Good overviews of methylation analyses pitfalls and tools can be found here and here and here.
+
+https://pubmed.ncbi.nlm.nih.gov/28334228/
+https://pubmed.ncbi.nlm.nih.gov/25278959/
+https://pubmed.ncbi.nlm.nih.gov/24867940/
+
+
+https://bmcbioinformatics.biomedcentral.com/articles/10.1186/s12859-022-04925-2
+https://github.com/Dario-Galanti/WGBS_downstream
+https://nbis-workshop-epigenomics.readthedocs.io/en/latest/content/tutorials/methylationSeq/Seq_Tutorial.html
+
+#### [2.5]
+Use bedGraph2cytosine to associate your coverage file with context:
+
+bedGraph2cytosine -o <output_file> --genome_folder <genome_path> -CX <your_bismark.cov>
+
+
+
+coverage2cytosine --gzip --genome /PATH/ -o coverage2cytosine_CpG_context bismark2bedGraph_CpG_context.gz.bismark.cov.gz
+coverage2cytosine --CX --gzip --genome /PATH/ -o coverage2cytosine_CHH_context bismark2bedGraph_CHH_context.gz.bismark.cov.gz
+coverage2cytosine --CX --gzip --genome /PATH/ -o coverage2cytosine_CHG_context bismark2bedGraph_CHG_context.gz.bismark.cov.gz
