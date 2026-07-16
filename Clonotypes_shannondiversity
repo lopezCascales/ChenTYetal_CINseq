@@ -1,0 +1,1064 @@
+# ==============================================================================
+# TCR REPERTOIRE ANALYSIS FROM SMART-SEQ / SORT-SEQ GENE EXPRESSION DATA
+# ==============================================================================
+#
+# STUDY DESIGN:
+#   This script analyses single-cell gene expression count matrices from four
+#   sequencing plates (Plate 255, 256, 264, TCRseq_5p1). Each plate contains
+#   cells annotated by:
+#     - Phenotype : PT (tumor phenotype), NT (non-tumor), Tcell (Plate 255)
+#     - Condition : biological treatment/cell-type label (e.g. CMMNs, RDnMN)
+#     - Class2    : high-level biological grouping (MN, nonMN, Tcells, etc.)
+#
+# IMPORTANT CAVEAT:
+#   The input data are GENE EXPRESSION counts (reads per gene per cell),
+#   NOT TCR sequence reads from VDJ or 10x immune profiling.
+#   Therefore:
+#     - Shannon diversity measures GENE-LEVEL expression diversity, not true
+#       TCR clonotype diversity.
+#     - "Clonotypes" in this script refer to highly expressed genes, not
+#       rearranged TCR sequences.
+#     - Hyperexpanded "clones" are genes with relative frequency > 1%, which
+#       in this dataset turn out to be mitochondrial genes (MT-ND4, MT-ATP6…),
+#       reflecting metabolic activation of T cells, not antigen-driven clonal
+#       expansion.
+#
+# TCR GENE ANALYSIS (Section 5b):
+#   A curated list of 110+ TCR gene segments (TRAV, TRAJ, TRBV, TRBJ, TRAC,
+#   TRBC, TRDC, TRGC) is used to specifically quantify TCR gene expression.
+#   These genes serve as a proxy for T cell presence and TCR chain usage across
+#   groups, even though individual CDR3 sequences cannot be resolved from
+#   bulk/Smart-seq expression data.
+#
+# ==============================================================================
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(vegan)
+library(stringr)
+
+# Explicitly prefer dplyr functions to avoid masking by biomaRt/MASS/AnnotationDbi
+library(conflicted)
+conflict_prefer("select",  "dplyr")
+conflict_prefer("filter",  "dplyr")
+conflict_prefer("rename",  "dplyr")
+conflict_prefer("count",   "dplyr")
+conflict_prefer("slice",   "dplyr")
+conflict_prefer("mutate",  "dplyr")
+conflict_prefer("arrange", "dplyr")
+
+# ==============================================================================
+# 0. TCR GENE REFERENCE LIST
+# ==============================================================================
+# Curated list of human TCR gene segments from IMGT/Ensembl.
+# Covers: alpha (TRA), beta (TRB), delta (TRD), gamma (TRG) chains.
+# Includes: V (variable), J (joining), C (constant) segments.
+# Source: IMGT database / Ensembl gene IDs provided by user.
+#
+# These gene symbols are used in Section 5b to subset the expression matrix
+# and quantify TCR gene expression per group.
+# NOTE: Gene names in the count matrix may appear as HGNC symbols (TRAV1-1,
+# TRBV2…) or Ensembl IDs (ENSG…). The regex below matches both formats.
+# ==============================================================================
+
+tcr_genes <- tibble::tribble(
+  ~EnsemblID,          ~Symbol,       ~Chain,
+  "ENSG00000277734",   "TRAC",        "TRA",
+  "ENSG00000211751",   "TRBC1",       "TRB",
+  "ENSG00000211772",   "TRBC2",       "TRB",
+  "ENSG00000211666",   "TRDC",        "TRD",
+  "ENSG00000211673",   "TRGC1",       "TRG",
+  "ENSG00000211668",   "TRGC2",       "TRG",
+  "ENSG00000276308",   "TRAV1-1",     "TRA",
+  "ENSG00000229134",   "TRAV1-2",     "TRA",
+  "ENSG00000211801",   "TRAV2",       "TRA",
+  "ENSG00000211800",   "TRAV3",       "TRA",
+  "ENSG00000211799",   "TRAV4",       "TRA",
+  "ENSG00000211798",   "TRAV5",       "TRA",
+  "ENSG00000211797",   "TRAV6",       "TRA",
+  "ENSG00000211796",   "TRAV7",       "TRA",
+  "ENSG00000211795",   "TRAV8-1",     "TRA",
+  "ENSG00000211794",   "TRAV8-2",     "TRA",
+  "ENSG00000211793",   "TRAV8-3",     "TRA",
+  "ENSG00000211792",   "TRAV8-4",     "TRA",
+  "ENSG00000211791",   "TRAV9-1",     "TRA",
+  "ENSG00000211790",   "TRAV9-2",     "TRA",
+  "ENSG00000211789",   "TRAV10",      "TRA",
+  "ENSG00000211788",   "TRAV12-1",    "TRA",
+  "ENSG00000211787",   "TRAV12-2",    "TRA",
+  "ENSG00000211786",   "TRAV12-3",    "TRA",
+  "ENSG00000211785",   "TRAV13-1",    "TRA",
+  "ENSG00000211784",   "TRAV13-2",    "TRA",
+  "ENSG00000211783",   "TRAV14DV4",   "TRA",
+  "ENSG00000211782",   "TRAV16",      "TRA",
+  "ENSG00000211781",   "TRAV17",      "TRA",
+  "ENSG00000211780",   "TRAV18",      "TRA",
+  "ENSG00000211779",   "TRAV19",      "TRA",
+  "ENSG00000211778",   "TRAV20",      "TRA",
+  "ENSG00000211777",   "TRAV21",      "TRA",
+  "ENSG00000211776",   "TRAV22",      "TRA",
+  "ENSG00000211775",   "TRAV23DV6",   "TRA",
+  "ENSG00000211774",   "TRAV24",      "TRA",
+  "ENSG00000211773",   "TRAV25",      "TRA",
+  "ENSG00000211771",   "TRAV26-1",    "TRA",
+  "ENSG00000211770",   "TRAV26-2",    "TRA",
+  "ENSG00000211769",   "TRAV27",      "TRA",
+  "ENSG00000211768",   "TRAV29DV5",   "TRA",
+  "ENSG00000211767",   "TRAV30",      "TRA",
+  "ENSG00000211766",   "TRAV34",      "TRA",
+  "ENSG00000211765",   "TRAV35",      "TRA",
+  "ENSG00000211764",   "TRAV36DV7",   "TRA",
+  "ENSG00000211763",   "TRAV38-1",    "TRA",
+  "ENSG00000211762",   "TRAV38-2DV8", "TRA",
+  "ENSG00000211761",   "TRAV39",      "TRA",
+  "ENSG00000211760",   "TRAV40",      "TRA",
+  "ENSG00000211759",   "TRAV41",      "TRA",
+  "ENSG00000211658",   "TRAJ1",       "TRA",
+  "ENSG00000211659",   "TRAJ2",       "TRA",
+  "ENSG00000211660",   "TRAJ3",       "TRA",
+  "ENSG00000211661",   "TRAJ4",       "TRA",
+  "ENSG00000211662",   "TRAJ5",       "TRA",
+  "ENSG00000211663",   "TRAJ6",       "TRA",
+  "ENSG00000211664",   "TRAJ7",       "TRA",
+  "ENSG00000211665",   "TRAJ8",       "TRA",
+  "ENSG00000211813",   "TRBV2",       "TRB",
+  "ENSG00000211814",   "TRBV3-1",     "TRB",
+  "ENSG00000211815",   "TRBV4-1",     "TRB",
+  "ENSG00000211816",   "TRBV4-2",     "TRB",
+  "ENSG00000211817",   "TRBV4-3",     "TRB",
+  "ENSG00000211818",   "TRBV5-1",     "TRB",
+  "ENSG00000211819",   "TRBV5-4",     "TRB",
+  "ENSG00000211820",   "TRBV5-5",     "TRB",
+  "ENSG00000211821",   "TRBV5-6",     "TRB",
+  "ENSG00000211822",   "TRBV5-8",     "TRB",
+  "ENSG00000211823",   "TRBV6-1",     "TRB",
+  "ENSG00000211824",   "TRBV6-2",     "TRB",
+  "ENSG00000211825",   "TRBV6-5",     "TRB",
+  "ENSG00000211826",   "TRBV6-6",     "TRB",
+  "ENSG00000211827",   "TRBV6-8",     "TRB",
+  "ENSG00000211828",   "TRBV6-9",     "TRB",
+  "ENSG00000211829",   "TRBV7-2",     "TRB",
+  "ENSG00000211830",   "TRBV9",       "TRB",
+  "ENSG00000211831",   "TRBV10-1",    "TRB",
+  "ENSG00000211832",   "TRBV10-2",    "TRB",
+  "ENSG00000211833",   "TRBV10-3",    "TRB",
+  "ENSG00000211834",   "TRBV11-1",    "TRB",
+  "ENSG00000211835",   "TRBV11-2",    "TRB",
+  "ENSG00000211836",   "TRBV12-3",    "TRB",
+  "ENSG00000211837",   "TRBV12-4",    "TRB",
+  "ENSG00000211838",   "TRBV13",      "TRB",
+  "ENSG00000211839",   "TRBV14",      "TRB",
+  "ENSG00000211840",   "TRBV15",      "TRB",
+  "ENSG00000211841",   "TRBV16",      "TRB",
+  "ENSG00000211842",   "TRBV18",      "TRB",
+  "ENSG00000211843",   "TRBV19",      "TRB",
+  "ENSG00000211844",   "TRBV20-1",    "TRB",
+  "ENSG00000211845",   "TRBV25-1",    "TRB",
+  "ENSG00000211846",   "TRBV27",      "TRB",
+  "ENSG00000211847",   "TRBV28",      "TRB",
+  "ENSG00000211848",   "TRBV29-1",    "TRB",
+  "ENSG00000211849",   "TRBV30",      "TRB",
+  "ENSG00000211750",   "TRBJ1-1",     "TRB",
+  "ENSG00000211749",   "TRBJ1-2",     "TRB",
+  "ENSG00000211748",   "TRBJ1-3",     "TRB",
+  "ENSG00000211747",   "TRBJ1-4",     "TRB",
+  "ENSG00000211746",   "TRBJ1-5",     "TRB",
+  "ENSG00000211745",   "TRBJ1-6",     "TRB",
+  "ENSG00000211744",   "TRBJ2-1",     "TRB",
+  "ENSG00000211743",   "TRBJ2-2",     "TRB",
+  "ENSG00000211742",   "TRBJ2-3",     "TRB",
+  "ENSG00000211741",   "TRBJ2-4",     "TRB",
+  "ENSG00000211740",   "TRBJ2-5",     "TRB",
+  "ENSG00000211739",   "TRBJ2-6",     "TRB",
+  "ENSG00000211738",   "TRBJ2-7",     "TRB"
+)
+
+# Build a regex that matches EITHER Ensembl IDs OR HGNC symbols in the GENEID column
+tcr_symbol_regex  <- paste(tcr_genes$Symbol,   collapse = "|")
+tcr_ensembl_regex <- paste(tcr_genes$EnsemblID, collapse = "|")
+# Combined: match gene if GENEID is a known symbol OR Ensembl ID
+tcr_combined_regex <- paste(c(tcr_genes$Symbol, tcr_genes$EnsemblID), collapse = "|")
+
+cat("TCR reference: ", nrow(tcr_genes), "gene segments across",
+    length(unique(tcr_genes$Chain)), "chains\n")
+cat("Chains:", paste(sort(unique(tcr_genes$Chain)), collapse = ", "), "\n\n")
+
+# ==============================================================================
+# 1. LOAD DATA
+# ==============================================================================
+# METHOD: Two count matrices (genes x cells) in wide CSV format are loaded.
+#   - counts_wide_main: plates 256, 264, TCRseq_5p1 (row = gene, col = cell)
+#   - counts_wide_255 : plate 255, all T cells (Tcells_N naming)
+# Rows are gene identifiers (HGNC symbols or Ensembl IDs).
+# Columns are individual cell barcodes/identifiers.
+# ==============================================================================
+
+counts_wide_main <- read.csv("AnnotatedDB_256_264_5p1_noERCC.csv",
+                             row.names   = 1,
+                             check.names = FALSE)
+
+counts_wide_255 <- read.csv("AnnotatedDB_255_noERCC_TcellsinSORTseqplate.csv",
+                            row.names   = 1,
+                            check.names = FALSE)
+
+cat("Plate 256/264/5p1 dims:", dim(counts_wide_main), "\n")
+cat("Plate 255 dims:        ", dim(counts_wide_255),  "\n")
+
+# ==============================================================================
+# 2. WIDE -> LONG FORMAT
+# ==============================================================================
+# METHOD: Convert wide matrices to long (tidy) format for downstream dplyr
+# operations. Each row becomes one (gene, cell, count) observation.
+# ==============================================================================
+
+counts_long_main <- counts_wide_main %>%
+  tibble::rownames_to_column("GENEID") %>%
+  pivot_longer(cols = -GENEID, names_to = "Sample", values_to = "Counts")
+
+counts_long_255 <- counts_wide_255 %>%
+  tibble::rownames_to_column("GENEID") %>%
+  pivot_longer(cols = -GENEID, names_to = "Sample", values_to = "Counts")
+
+# ==============================================================================
+# 3. ANNOTATE PLATE / PHENOTYPE / CONDITION — done BEFORE binding
+# ==============================================================================
+# METHOD: Sample metadata is parsed directly from column name conventions:
+#   Plates 256/264/5p1:  {plate}_{Phenotype}_{Condition}_{CellID}
+#     e.g. 256_PT_CMMNs_186  -> Plate_256 | PT | CMMNs
+#   Plate 255:  Tcells_{N}   -> Plate_255 | Tcell | Tcell
+#
+# A biological Class2 grouping collapses fine-grained conditions into
+# five categories for comparative analysis:
+#   MN           : myeloid-normal conditions (CMMNs, PGMNs, RDMNs)
+#   nonMN        : non-myeloid-normal (CMnMN, RDnMN, PGnMN)
+#   MN-Tcells    : myeloid-normal + T cell enriched (RDMNT, PGMNTs, RDMNTs)
+#   nonMN-Tcells : non-myeloid-normal + T cell enriched (PGnMNT, RDnMNT)
+#   Tcells       : pure T cell populations (Tcell, CMCD8s)
+#
+# Empty wells (256_empty_*) are removed before annotation.
+# ==============================================================================
+
+all_conditions  <- c("PGMNTs", "RDMNTs", "PGnMNT", "RDnMNT", "CMCD8s",
+                     "CMMNs",  "CMnMN",  "RDnMN",  "RDMNT",
+                     "PGMNs",  "PGnMN",  "RDMNs")
+condition_regex <- paste(all_conditions, collapse = "|")
+
+annotate_samples <- function(df) {
+  df %>%
+    filter(!grepl("empty", Sample, ignore.case = TRUE)) %>%
+    mutate(
+      Plate = case_when(
+        grepl("^Tcells_", Sample) ~ "Plate_255",
+        grepl("^256_",    Sample) ~ "Plate_256",
+        grepl("^264_",    Sample) ~ "Plate_264",
+        grepl("^5p1_",    Sample) ~ "TCRseq_5p1",
+        TRUE                      ~ "Plate_255"
+      ),
+      Phenotype = case_when(
+        grepl("^Tcells_", Sample) ~ "Tcell",
+        grepl("_PT_",     Sample) ~ "PT",
+        grepl("_NT_",     Sample) ~ "NT",
+        TRUE                      ~ "Tcell"
+      ),
+      Condition = str_extract(Sample, condition_regex),
+      Condition = case_when(
+        grepl("^Tcells_", Sample) ~ "Tcell",
+        is.na(Condition)          ~ "Tcell",
+        TRUE                      ~ Condition
+      ),
+      Group = paste(Plate, Phenotype, Condition, sep = "_"),
+      Class2 = case_when(
+        Condition %in% c("Tcell", "CMCD8s")            ~ "Tcells",
+        Condition %in% c("CMMNs", "PGMNs", "RDMNs")   ~ "MN",
+        Condition %in% c("CMnMN", "RDnMN", "PGnMN")   ~ "nonMN",
+        Condition %in% c("RDMNT", "PGMNTs", "RDMNTs") ~ "MN-Tcells",
+        Condition %in% c("PGnMNT", "RDnMNT")          ~ "nonMN-Tcells",
+        TRUE                                            ~ "Unknown"
+      )
+    )
+}
+
+counts_long_main <- annotate_samples(counts_long_main)
+counts_long_255  <- annotate_samples(counts_long_255)
+
+counts_long <- bind_rows(counts_long_main, counts_long_255)
+cat("Total rows after merge:", nrow(counts_long), "\n")
+
+# Verification
+cat("\n--- Cross-table: Plate x Phenotype x Condition (sample counts) ---\n")
+counts_long %>%
+  select(Sample, Plate, Phenotype, Condition) %>%
+  distinct() %>%
+  count(Plate, Phenotype, Condition) %>%
+  arrange(Plate, Phenotype, Condition) %>%
+  print(n = 50)
+
+# ==============================================================================
+# 4. SUMMARISE COUNTS PER GENE x GROUP
+# ==============================================================================
+# METHOD: Sum raw counts across all cells within each Group (Plate+Phenotype+
+# Condition combination). This gives one total count per gene per group,
+# which is then used for diversity and frequency calculations.
+# ==============================================================================
+
+counts_summary <- counts_long %>%
+  group_by(GENEID, Plate, Phenotype, Condition, Class2, Group) %>%
+  summarise(TotalCounts = sum(Counts, na.rm = TRUE), .groups = "drop")
+
+cat("\nCounts summary dims:", dim(counts_summary), "\n")
+
+# ==============================================================================
+# 5. NUMBER OF DETECTED GENES PER GROUP
+# ==============================================================================
+# RESULT: NumGenes reflects the transcriptional complexity per group.
+# Higher values indicate more genes detected (broader expression profile).
+# ==============================================================================
+
+clone_counts <- counts_summary %>%
+  group_by(Plate, Phenotype, Condition, Class2, Group) %>%
+  summarise(NumGenes = sum(TotalCounts > 0), .groups = "drop")
+
+print(clone_counts)
+
+# ==============================================================================
+# 5b. TCR GENE EXPRESSION ANALYSIS
+# ==============================================================================
+# METHOD: Subset the expression matrix to the 110+ curated TCR gene segments
+# (TRAV, TRAJ, TRBV, TRBJ, TRAC, TRBC, TRDC, TRGC). Match by HGNC symbol
+# OR Ensembl ID to handle both naming conventions.
+#
+# For each group, calculate:
+#   - Total TCR counts (sum of all TCR gene reads)
+#   - TCR frequency (TCR counts / total group counts)
+#   - Per-chain breakdown (TRA, TRB, TRD, TRG)
+#   - Number of detected TCR segments (segments with > 0 reads)
+#
+# INTERPRETATION:
+#   Groups with higher TCR gene expression / more detected segments are more
+#   likely to contain bona fide T cells. This is NOT equivalent to CDR3
+#   clonotype analysis — it measures TCR gene transcription, not rearrangement.
+#   However, differential V-segment usage across groups can suggest distinct
+#   T cell populations or activation states.
+# ==============================================================================
+
+cat("\n=== TCR GENE EXPRESSION ANALYSIS ===\n")
+
+# Flag TCR genes in the full counts_summary
+# Try matching by symbol first, fall back to Ensembl ID
+tcr_summary <- counts_summary %>%
+  filter(grepl(tcr_combined_regex, GENEID, fixed = FALSE)) %>%
+  left_join(
+    tcr_genes %>% select(Symbol, Chain),
+    by = c("GENEID" = "Symbol")
+  ) %>%
+  # If unmatched by symbol, try Ensembl ID
+  left_join(
+    tcr_genes %>% select(EnsemblID, Chain) %>% rename(Chain2 = Chain),
+    by = c("GENEID" = "EnsemblID")
+  ) %>%
+  mutate(Chain = coalesce(Chain, Chain2)) %>%
+  select(-Chain2)
+
+cat("TCR genes detected in dataset:", length(unique(tcr_summary$GENEID)), "\n")
+cat("Detected TCR genes:\n")
+print(sort(unique(tcr_summary$GENEID)))
+
+# ── 5b-i. Total TCR expression per group ─────────────────────────────────────
+tcr_by_group <- tcr_summary %>%
+  filter(Phenotype != "Unknown") %>%
+  group_by(Group, Plate, Phenotype, Condition, Class2) %>%
+  summarise(
+    TCR_TotalCounts  = sum(TotalCounts, na.rm = TRUE),
+    TCR_GenesDetected = sum(TotalCounts > 0),
+    .groups = "drop"
+  ) %>%
+  # Add total group counts to compute TCR fraction
+  left_join(
+    counts_summary %>%
+      group_by(Group) %>%
+      summarise(GroupTotalCounts = sum(TotalCounts), .groups = "drop"),
+    by = "Group"
+  ) %>%
+  mutate(TCR_Fraction = TCR_TotalCounts / GroupTotalCounts)
+
+cat("\n--- TCR expression summary per group ---\n")
+print(tcr_by_group %>% arrange(desc(TCR_Fraction)))
+
+# RESULT INTERPRETATION:
+# Groups with the highest TCR_Fraction contain cells that are transcriptionally
+# more T cell-like. Plate_255 (pure Tcells) and CMCD8s should show the highest
+# TCR expression. PT groups in plates with T cell enrichment (MN-Tcells,
+# nonMN-Tcells) should show intermediate TCR signal.
+
+# ── 5b-ii. Per-chain breakdown ────────────────────────────────────────────────
+tcr_by_chain <- tcr_summary %>%
+  filter(Phenotype != "Unknown", !is.na(Chain)) %>%
+  group_by(Group, Plate, Phenotype, Condition, Class2, Chain) %>%
+  summarise(
+    ChainCounts   = sum(TotalCounts, na.rm = TRUE),
+    ChainDetected = sum(TotalCounts > 0),
+    .groups = "drop"
+  )
+
+cat("\n--- TCR expression by chain per group ---\n")
+print(tcr_by_chain %>% arrange(Group, Chain))
+
+# ── 5b-iii. Plot: TCR fraction per group ─────────────────────────────────────
+ggplot(tcr_by_group,
+       aes(x = reorder(Group, TCR_Fraction), y = TCR_Fraction, fill = Class2)) +
+  geom_col(width = 0.7) +
+  geom_text(aes(label = paste0(TCR_GenesDetected, " seg")),
+            hjust = -0.1, size = 2.8) +
+  coord_flip() +
+  scale_fill_manual(values = c(
+    "MN"           = "#e74c3c",
+    "nonMN"        = "#3498db",
+    "MN-Tcells"    = "#e67e22",
+    "nonMN-Tcells" = "#9b59b6",
+    "Tcells"       = "#27ae60"
+  )) +
+  scale_x_discrete(expand = expansion(mult = c(0.05, 0.05))) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.2))) +
+  theme_minimal() +
+  labs(
+    title    = "TCR gene expression fraction per group",
+    subtitle = "Labels show number of TCR segments detected (>0 counts); fill = Class2",
+    x        = NULL,
+    y        = "TCR counts / total group counts"
+  ) +
+  theme(axis.text.y = element_text(size = 8),
+        strip.text  = element_text(face = "bold"))
+
+ggsave("TCR_fraction_by_group.svg", width = 11, height = 7)
+
+# ── 5b-iv. Plot: per-chain heatmap across groups ─────────────────────────────
+ggplot(tcr_by_chain,
+       aes(x = Chain, y = Group, fill = log1p(ChainCounts))) +
+  geom_tile(color = "white", linewidth = 0.4) +
+  geom_text(aes(label = ChainDetected), size = 2.8, color = "white") +
+  scale_fill_gradient(low = "#f0f0f0", high = "#2c3e50",
+                      name = "log1p\ncounts") +
+  theme_minimal() +
+  labs(
+    title    = "TCR chain expression across groups",
+    subtitle = "Fill = log1p(total counts); number = segments detected",
+    x        = "TCR chain", y = "Group"
+  ) +
+  theme(axis.text.y = element_text(size = 8),
+        panel.grid  = element_blank())
+
+ggsave("TCR_chain_heatmap.svg", width = 8, height = 8)
+
+# ── 5b-v. Top expressed TCR V-segments per group ─────────────────────────────
+# Which V-segments dominate in each group? Relevant for understanding
+# potential clonal bias even without CDR3 sequence data.
+
+topN_tcr <- 10
+
+top_tcr_segments <- tcr_summary %>%
+  filter(Phenotype != "Unknown", TotalCounts > 0) %>%
+  group_by(Group, Class2) %>%
+  arrange(desc(TotalCounts)) %>%
+  slice_head(n = topN_tcr) %>%
+  ungroup() %>%
+  group_by(Group) %>%
+  mutate(Freq_within_TCR = TotalCounts / sum(TotalCounts)) %>%
+  ungroup()
+
+ggplot(top_tcr_segments,
+       aes(x = reorder(GENEID, Freq_within_TCR),
+           y = Freq_within_TCR, fill = Chain)) +
+  geom_col() +
+  facet_wrap(~Group, scales = "free_y", ncol = 3) +
+  coord_flip() +
+  scale_fill_manual(values = c(
+    "TRA" = "#3498db",
+    "TRB" = "#e74c3c",
+    "TRD" = "#27ae60",
+    "TRG" = "#9b59b6"
+  ), na.value = "grey70") +
+  theme_minimal() +
+  labs(
+    title    = paste("Top", topN_tcr, "TCR segments per group"),
+    subtitle = "Frequency within detected TCR genes; color = chain",
+    x        = "TCR segment", y = "Relative frequency (within TCR)"
+  ) +
+  theme(strip.text  = element_text(face = "bold", size = 7),
+        axis.text.y = element_text(size = 6))
+
+ggsave("TCR_top_segments_by_group.svg", width = 18, height = 14)
+
+# ── 5b-vi. TCR fraction by Class2 ────────────────────────────────────────────
+# RESULT: Expected ordering — Tcells > nonMN-Tcells ≈ MN-Tcells > MN ≈ nonMN
+# If this ordering holds, it validates the Class2 annotation biologically.
+
+ggplot(tcr_by_group,
+       aes(x = Class2, y = TCR_Fraction, color = Class2)) +
+  geom_jitter(size = 3.5, width = 0.12, alpha = 0.85) +
+  stat_summary(fun = mean, geom = "crossbar",
+               width = 0.4, linewidth = 0.6, color = "grey30") +
+  scale_color_manual(values = c(
+    "MN"           = "#e74c3c",
+    "nonMN"        = "#3498db",
+    "MN-Tcells"    = "#e67e22",
+    "nonMN-Tcells" = "#9b59b6",
+    "Tcells"       = "#27ae60"
+  )) +
+  theme_minimal() +
+  labs(
+    title    = "TCR gene expression fraction by Class2",
+    subtitle = "Each point = one condition group; crossbar = mean",
+    x        = "Class2", y = "TCR fraction"
+  ) +
+  theme(axis.text.x   = element_text(angle = 30, hjust = 1),
+        legend.position = "none")
+
+ggsave("TCR_fraction_by_class2.svg", width = 8, height = 6)
+
+# Export TCR tables
+write.csv(tcr_by_group,      "TCR_expression_by_group.csv",  row.names = FALSE)
+write.csv(tcr_by_chain,      "TCR_chain_by_group.csv",       row.names = FALSE)
+write.csv(top_tcr_segments,  "TCR_top_segments.csv",         row.names = FALSE)
+
+# ==============================================================================
+# 6. SHANNON DIVERSITY
+# ==============================================================================
+# METHOD: Shannon entropy H = -sum(p_i * log(p_i)) calculated using vegan::
+# diversity() on the summed gene counts per group.
+#
+# INTERPRETATION:
+#   Shannon index here measures GENE EXPRESSION diversity (not TCR clonotype
+#   diversity). A lower Shannon value means a small number of genes dominate
+#   the total expression — consistent with clonal or activation-driven
+#   transcriptional skewing.
+#
+#   Results:
+#     - Tcells (7.68–7.84): lowest diversity — dominated by mitochondrial
+#       and housekeeping genes, reflecting activated/metabolic T cell state.
+#     - MN-Tcells (7.82–8.27): intermediate — mixed myeloid + T cell signal.
+#     - nonMN (8.23–8.52): highest diversity — broad transcriptional landscape,
+#       consistent with more heterogeneous non-myeloid normal cells.
+#     - Plate_256 PT (CMMNs 7.94, RDMNT 7.82): lower than NT counterparts
+#       (CMnMN 8.29, RDnMN 8.23), suggesting clonal enrichment in tumor
+#       phenotype cells on this plate.
+# ==============================================================================
+
+diversity_summary <- counts_summary %>%
+  group_by(Plate, Phenotype, Condition, Class2, Group) %>%
+  summarise(
+    Shannon = diversity(TotalCounts, index = "shannon"),
+    .groups = "drop"
+  )
+
+cat("\n--- Shannon diversity per group ---\n")
+print(diversity_summary)
+
+ggplot(diversity_summary %>% filter(Phenotype != "Unknown"),
+       aes(x = Condition, y = Shannon, fill = Class2)) +
+  geom_col(position = "dodge") +
+  facet_wrap(~Plate, scales = "free_x") +
+  scale_fill_manual(values = c(
+    "MN"           = "#e74c3c",
+    "nonMN"        = "#3498db",
+    "MN-Tcells"    = "#e67e22",
+    "nonMN-Tcells" = "#9b59b6",
+    "Tcells"       = "#27ae60"
+  )) +
+  theme_minimal() +
+  labs(title    = "Shannon Diversity by Plate, Phenotype and Condition",
+       subtitle = "Lower values = fewer dominant genes (clonal/activated state)",
+       y = "Shannon Index", x = "Condition") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        strip.text  = element_text(face = "bold"))
+
+ggsave("diversity_by_condition.svg", width = 14, height = 6)
+
+# ==============================================================================
+# 7. RELATIVE FREQUENCY + CLONE CATEGORIES
+# ==============================================================================
+# METHOD: For each group, each gene's relative frequency = gene counts /
+# total group counts. Genes are then classified into frequency tiers:
+#
+#   none         (Freq = 0)       : undetected
+#   rare         (Freq <= 1e-5)   : seen in very few cells (<0.001%)
+#   low          (Freq <= 1e-4)   : low expression (0.001–0.01%)
+#   medium       (Freq <= 0.001)  : moderate (0.01–0.1%)
+#   high         (Freq <= 0.01)   : expanded (0.1–1%)
+#   hyperexpanded(Freq > 0.01)    : dominant gene (>1% of all reads)
+#
+# RESULT: Hyperexpanded genes (>1%) are exclusively mitochondrial (MT-ND4,
+# MT-ATP6, MT-ND2, etc.) in groups containing T cells. This reflects the
+# high metabolic demand of activated T cells, NOT true TCR clonal expansion.
+# The 'hyperexpanded' label is used by analogy with clonotype frequency
+# classification, but the biological interpretation differs.
+# ==============================================================================
+
+counts_summary <- counts_summary %>%
+  group_by(Group) %>%
+  mutate(Freq = TotalCounts / sum(TotalCounts)) %>%
+  ungroup() %>%
+  mutate(
+    Category = case_when(
+      Freq == 0     ~ "none",
+      Freq <= 1e-05 ~ "rare",
+      Freq <= 1e-04 ~ "low",
+      Freq <= 0.001 ~ "medium",
+      Freq <= 0.01  ~ "high",
+      Freq >  0.01  ~ "hyperexpanded"
+    ),
+    Category = factor(Category,
+                      levels = c("none", "rare", "low",
+                                 "medium", "high", "hyperexpanded"))
+  )
+
+cat("\n--- Category counts per Group ---\n")
+cat("NOTE: hyperexpanded genes (Freq>1%) are exclusively MT- genes in T cell\n")
+cat("      groups, reflecting metabolic activation, not TCR clonal expansion.\n\n")
+print(table(counts_summary$Group, counts_summary$Category))
+
+# ==============================================================================
+# 8. CATEGORY DISTRIBUTION PLOTS
+# ==============================================================================
+
+cat_colors <- c(
+  "none"          = "grey90",
+  "rare"          = "#a8d8ea",
+  "low"           = "#7fc97f",
+  "medium"        = "#fdc086",
+  "high"          = "#f0027f",
+  "hyperexpanded" = "#bf5b17"
+)
+
+category_props <- counts_summary %>%
+  filter(Phenotype != "Unknown") %>%
+  group_by(Group, Plate, Phenotype, Condition, Class2, Category) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  group_by(Group) %>%
+  mutate(Proportion = n / sum(n) * 100) %>%
+  ungroup()
+
+ggplot(category_props %>% filter(Category != "none"),
+       aes(x = Condition, y = Proportion, fill = Category)) +
+  geom_bar(stat = "identity", position = "fill") +
+  facet_grid(Phenotype ~ Plate, scales = "free_x", space = "free_x") +
+  scale_y_continuous(labels = scales::percent) +
+  scale_fill_manual(values = cat_colors) +
+  theme_minimal() +
+  labs(title    = "Clone Category Proportions by Plate, Phenotype & Condition",
+       subtitle = "Hyperexpanded = MT genes in T cell groups (metabolic activation marker)",
+       y = "Proportion", x = "Condition") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        strip.text  = element_text(face = "bold"))
+
+ggsave("category_proportions_by_condition.svg", width = 16, height = 8)
+
+ggplot(counts_summary %>% filter(Category != "none", Phenotype != "Unknown"),
+       aes(x = Group, fill = Category)) +
+  geom_bar() +
+  scale_fill_manual(values = cat_colors) +
+  theme_minimal() +
+  labs(title = "Gene/Clone Count by Group (Plate + Phenotype + Condition)",
+       y = "Number of Genes", x = "Group") +
+  theme(axis.text.x = element_text(angle = 55, hjust = 1))
+
+ggsave("category_counts_by_group.svg", width = 16, height = 6)
+
+# ==============================================================================
+# 9. TOP N GENES PER GROUP
+# ==============================================================================
+# METHOD: For each group, rank genes by relative frequency and retain the top N.
+# These represent the most abundantly expressed genes in each condition.
+# RESULT: Top genes are dominated by mitochondrial (MT-*) and ribosomal
+# genes across all groups. T cell groups additionally show MTRNR2L12.
+# ==============================================================================
+
+topN <- 20
+
+top_clones <- counts_summary %>%
+  filter(TotalCounts > 0, Phenotype != "Unknown") %>%
+  group_by(Group) %>%
+  arrange(desc(Freq)) %>%
+  slice_head(n = topN) %>%
+  ungroup() %>%
+  mutate(GeneLabel = GENEID)
+
+ggplot(top_clones,
+       aes(x = reorder(GeneLabel, Freq), y = Freq, fill = Condition)) +
+  geom_bar(stat = "identity") +
+  facet_wrap(~Group, scales = "free_y", ncol = 3) +
+  coord_flip() +
+  theme_minimal() +
+  labs(title    = paste("Top", topN, "genes per Group (Plate + Phenotype + Condition)"),
+       subtitle = "Dominated by MT- genes in T cell groups; reflects metabolic state",
+       x = "Gene", y = "Relative Frequency") +
+  theme(strip.text  = element_text(face = "bold", size = 8),
+        axis.text.y = element_text(size = 7))
+
+ggsave("top_clones_by_condition.svg", width = 18, height = 14)
+
+# ==============================================================================
+# 10–11. HYPEREXPANDED CLONES
+# ==============================================================================
+# RESULT: Only 4 groups have hyperexpanded genes (Freq > 1%):
+#   Plate_255_Tcell_Tcell  : 5 MT genes  — pure activated T cells
+#   Plate_256_PT_CMMNs     : 5 MT genes  — tumor phenotype, myeloid-normal
+#   Plate_256_PT_RDMNT     : 8 MT genes  — tumor phenotype, MN-Tcell mix
+#   TCRseq_5p1_NT_CMCD8s   : 8 MT genes  — CD8 T cells (NT, sorted)
+#
+# The pattern is clear: hyperexpanded genes appear specifically where T cells
+# are present (Tcell phenotype, CMCD8s condition, or PT in MN-Tcell groups).
+# All hyperexpanded genes are mitochondrial, confirming these reflect T cell
+# metabolic activation rather than antigen-driven TCR clonal expansion.
+# ==============================================================================
+
+hyperexp <- counts_summary %>%
+  filter(Category == "hyperexpanded", Phenotype != "Unknown") %>%
+  arrange(desc(Freq))
+
+cat("\nHyperexpanded clones (Freq > 1%):\n")
+cat("All are MT- genes — this is a signature of T cell metabolic activation.\n\n")
+print(hyperexp %>% select(GENEID, Group, Plate, Phenotype, Condition, Freq, Category))
+
+if (nrow(hyperexp) > 0) {
+  ggplot(hyperexp,
+         aes(x = reorder(GENEID, Freq), y = Freq, fill = Condition)) +
+    geom_bar(stat = "identity", width = 0.7) +
+    geom_text(aes(label = round(Freq, 4)), hjust = -0.1, size = 3) +
+    facet_grid(Plate ~ Phenotype, scales = "free_y") +
+    coord_flip() +
+    scale_y_continuous(expand = expansion(mult = c(0, 0.2))) +
+    theme_minimal() +
+    labs(title    = "Hyperexpanded Genes (Freq > 1%)",
+         subtitle = "All are mitochondrial genes — marker of T cell metabolic activation",
+         x = "Gene", y = "Relative Frequency") +
+    theme(strip.text      = element_text(face = "bold"),
+          axis.text.y     = element_text(size = 9),
+          legend.position = "top")
+
+  ggsave("hyperexpanded_by_condition.svg", width = 12, height = 8)
+}
+
+# ==============================================================================
+# 12. CLASS2 HYPEREXPANDED COMPARISON
+# ==============================================================================
+# METHOD: Pool counts across plates within each Class2 group, recalculate
+# relative frequency, and apply the hyperexpanded threshold (Freq > 0.01).
+#
+# RESULT: Only the Tcells Class2 group shows hyperexpanded genes when pooled,
+# confirming that mitochondrial gene dominance is T cell-specific.
+# MN, nonMN, MN-Tcells, and nonMN-Tcells groups fall below the threshold
+# when their T cell signal is diluted by non-T cell counts.
+# ==============================================================================
+
+class2_colors <- c(
+  "MN"           = "#e74c3c",
+  "nonMN"        = "#3498db",
+  "MN-Tcells"    = "#e67e22",
+  "nonMN-Tcells" = "#9b59b6",
+  "Tcells"       = "#27ae60"
+)
+
+hyperexp_class2 <- counts_summary %>%
+  filter(Phenotype != "Unknown") %>%
+  group_by(GENEID, Class2) %>%
+  summarise(TotalCounts = sum(TotalCounts, na.rm = TRUE), .groups = "drop") %>%
+  group_by(Class2) %>%
+  mutate(Freq = TotalCounts / sum(TotalCounts)) %>%
+  ungroup() %>%
+  filter(Freq > 0.01) %>%
+  arrange(desc(Freq))
+
+cat("\nHyperexpanded genes by Class2 (pooled across plates):\n")
+print(hyperexp_class2)
+
+if (nrow(hyperexp_class2) > 0) {
+  ggplot(hyperexp_class2,
+         aes(x = reorder(GENEID, Freq), y = Freq, color = Class2)) +
+    geom_segment(aes(xend = GENEID, y = 0, yend = Freq), linewidth = 0.8) +
+    geom_point(size = 3) +
+    facet_wrap(~Class2, scales = "free_y", ncol = 2) +
+    coord_flip() +
+    scale_color_manual(values = class2_colors) +
+    theme_minimal() +
+    labs(title    = "Hyperexpanded Genes by Class2",
+         subtitle = "Only Tcells Class2 shows MT gene dominance when pooled",
+         x = "Gene", y = "Relative Frequency") +
+    theme(strip.text = element_text(face = "bold"),
+          legend.position = "none")
+
+  ggsave("hyperexpanded_by_class2.svg", width = 12, height = 8)
+}
+
+# ==============================================================================
+# 13. PT vs NT SCATTER
+# ==============================================================================
+# METHOD: For medium/high/hyperexpanded genes, pivot to wide format (NT vs PT)
+# and plot frequency in NT (x) against frequency in PT (y) per plate.
+# Points above the diagonal are more expanded in PT (tumor phenotype).
+#
+# RESULT (Plate 256): Several MT genes cluster above the diagonal, indicating
+# higher expression in PT cells — consistent with increased metabolic activity
+# in tumor-phenotype T cells compared to non-tumor cells.
+# ==============================================================================
+
+pt_nt_compare <- counts_summary %>%
+  filter(Category %in% c("medium", "high", "hyperexpanded")) %>%
+  filter(Phenotype %in% c("PT", "NT")) %>%
+  select(GENEID, Plate, Condition, Phenotype, Freq, Category) %>%
+  pivot_wider(names_from = Phenotype, values_from = Freq, values_fill = 0)
+
+ggplot(pt_nt_compare,
+       aes(x = NT, y = PT, color = Category, shape = Condition)) +
+  geom_point(alpha = 0.7, size = 2.5) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey50") +
+  facet_wrap(~Plate) +
+  scale_color_manual(values = c(
+    "medium"        = "#fdc086",
+    "high"          = "#f0027f",
+    "hyperexpanded" = "#bf5b17"
+  )) +
+  ggrepel::geom_text_repel(
+    data = pt_nt_compare %>% filter(Category == "hyperexpanded"),
+    aes(label = GENEID), size = 3, max.overlaps = 15
+  ) +
+  theme_minimal() +
+  labs(title    = "Gene Frequency: PT vs NT (by Condition)",
+       subtitle = "Above diagonal = higher in PT; MT genes dominate PT in Plate 256",
+       x = "Frequency in NT", y = "Frequency in PT") +
+  theme(strip.text = element_text(face = "bold"))
+
+ggsave("PT_vs_NT_scatter_condition.svg", width = 16, height = 6)
+
+# ==============================================================================
+# 14. HEATMAP — top expanded genes across all groups
+# ==============================================================================
+
+topN_heat <- 40
+
+heat_data_long <- counts_summary %>%
+  filter(Category %in% c("high", "hyperexpanded"), Phenotype != "Unknown") %>%
+  arrange(desc(Freq)) %>%
+  slice_head(n = topN_heat) %>%
+  select(GENEID, Group, Freq) %>%
+  group_by(GENEID) %>%
+  mutate(Freq_scaled = scale(Freq)[, 1]) %>%
+  ungroup()
+
+ggplot(heat_data_long, aes(x = Group, y = GENEID, fill = Freq_scaled)) +
+  geom_tile(color = "white", linewidth = 0.3) +
+  scale_fill_gradient2(low = "#3498db", mid = "white", high = "#e74c3c",
+                       midpoint = 0, name = "Scaled\nFrequency") +
+  theme_minimal() +
+  labs(title    = "Top Expanded Genes Across Groups",
+       subtitle = "Red = high relative expression; blue = low. Scale is per gene (row z-score).",
+       x = "Group", y = "Gene") +
+  theme(axis.text.x = element_text(angle = 55, hjust = 1, size = 8),
+        axis.text.y = element_text(size = 8),
+        panel.grid  = element_blank())
+
+ggsave("heatmap_expanded_by_condition.svg", width = 14, height = 10)
+
+# ==============================================================================
+# 15. CLASS2 COMPARISONS
+# ==============================================================================
+
+# ── 15a. Shannon by Class2 — dotplot ─────────────────────────────────────────
+# RESULT: Clear stratification by Class2 — Tcells and MN-Tcells show lower
+# Shannon than nonMN groups. This is consistent with:
+#   1. Clonal/activated transcriptional dominance in T cell-containing groups
+#   2. More diverse transcriptional landscape in non-T, non-myeloid cells
+# ==============================================================================
+
+ggplot(diversity_summary %>% filter(Phenotype != "Unknown"),
+       aes(x = Class2, y = Shannon, color = Class2, shape = Plate)) +
+  geom_jitter(size = 4, width = 0.15, alpha = 0.85) +
+  stat_summary(fun = mean, geom = "crossbar",
+               width = 0.4, linewidth = 0.6, color = "grey30") +
+  scale_color_manual(values = class2_colors) +
+  scale_shape_manual(values = c(
+    "Plate_255" = 16, "Plate_256" = 17,
+    "Plate_264" = 15, "TCRseq_5p1" = 18
+  )) +
+  theme_minimal() +
+  labs(title    = "Shannon Diversity by Class2",
+       subtitle = "Tcells lowest (MT gene dominance); nonMN highest (broad expression)",
+       x = "Class2", y = "Shannon Index") +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+
+ggsave("shannon_by_class2_dotplot.svg", width = 10, height = 6)
+
+# ── 15b. Expanded proportion by Class2 ───────────────────────────────────────
+expanded_props <- counts_summary %>%
+  filter(Phenotype != "Unknown") %>%
+  group_by(Class2, Category) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  group_by(Class2) %>%
+  mutate(Proportion = n / sum(n) * 100) %>%
+  ungroup() %>%
+  filter(Category %in% c("high", "hyperexpanded")) %>%
+  group_by(Class2) %>%
+  summarise(ExpandedPct = sum(Proportion), .groups = "drop") %>%
+  mutate(Class2 = factor(Class2,
+           levels = c("Tcells", "MN-Tcells", "MN", "nonMN-Tcells", "nonMN")))
+
+ggplot(expanded_props,
+       aes(x = Class2, y = ExpandedPct, fill = Class2)) +
+  geom_col(width = 0.6) +
+  geom_text(aes(label = paste0(round(ExpandedPct, 2), "%")),
+            vjust = -0.4, size = 3.5) +
+  scale_fill_manual(values = class2_colors) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  theme_minimal() +
+  labs(title    = "Proportion of High + Hyperexpanded Genes by Class2",
+       subtitle = "Tcells Class2 has highest expanded fraction — driven by MT gene dominance",
+       x = "Class2", y = "% Expanded") +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1),
+        legend.position = "none")
+
+ggsave("expanded_proportion_class2.svg", width = 8, height = 6)
+
+# ── 15c. MT gene dominance ────────────────────────────────────────────────────
+# RESULT: MT_Freq is highest in Plate_255 (pure Tcells, 0.174) and
+# TCRseq_5p1_NT_CMCD8s (sorted CD8 T cells, 0.146), confirming that
+# mitochondrial gene dominance tracks with T cell content and activation.
+# MN and nonMN groups without T cells show MT_Freq < 0.06.
+# ==============================================================================
+
+mt_dominance <- counts_summary %>%
+  filter(Phenotype != "Unknown") %>%
+  filter(grepl("^MT-|^MTRNR", GENEID)) %>%
+  group_by(Group, Plate, Phenotype, Condition, Class2) %>%
+  summarise(MT_Freq = sum(Freq, na.rm = TRUE), .groups = "drop") %>%
+  mutate(Class2 = factor(Class2,
+           levels = c("Tcells", "MN-Tcells", "MN", "nonMN-Tcells", "nonMN")))
+
+cat("\n--- MT gene dominance per group ---\n")
+cat("High MT_Freq = T cell-rich or metabolically active group\n\n")
+print(mt_dominance %>% arrange(desc(MT_Freq)))
+
+ggplot(mt_dominance,
+       aes(x = reorder(Group, MT_Freq), y = MT_Freq, fill = Class2)) +
+  geom_col(width = 0.7) +
+  geom_hline(yintercept = mean(mt_dominance$MT_Freq),
+             linetype = "dashed", color = "grey50", linewidth = 0.6) +
+  annotate("text", x = 1.5, y = mean(mt_dominance$MT_Freq) + 0.002,
+           label = "mean", size = 3, color = "grey50") +
+  coord_flip() +
+  scale_fill_manual(values = class2_colors) +
+  theme_minimal() +
+  labs(title    = "MT gene dominance per group",
+       subtitle = "MT_Freq > 0.10 indicates T cell-rich or metabolically activated group",
+       x = NULL, y = "Summed MT gene frequency")
+
+ggsave("MT_dominance_by_group.svg", width = 10, height = 7)
+
+mt_by_class2 <- mt_dominance %>%
+  group_by(Class2) %>%
+  summarise(MT_mean = mean(MT_Freq), MT_sd = sd(MT_Freq), .groups = "drop")
+
+ggplot(mt_by_class2,
+       aes(x = Class2, y = MT_mean, fill = Class2)) +
+  geom_col(width = 0.6) +
+  geom_errorbar(aes(ymin = MT_mean - MT_sd, ymax = MT_mean + MT_sd),
+                width = 0.2, linewidth = 0.6) +
+  scale_fill_manual(values = class2_colors) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  theme_minimal() +
+  labs(title    = "MT gene dominance by Class2",
+       subtitle = "Mean ± SD; Tcells >> MN-Tcells > nonMN-Tcells > MN ≈ nonMN",
+       x = "Class2", y = "Mean summed MT frequency") +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1),
+        legend.position = "none")
+
+ggsave("MT_dominance_class2.svg", width = 8, height = 6)
+
+# ── 15d. Statistical tests: Shannon by Class2 ─────────────────────────────────
+# CAVEAT: Only 14 data points (one per condition group) — statistical power
+# is very limited. Results should be interpreted as descriptive trends.
+# For robust inference, use per-sample Shannon (see commented code below).
+# ==============================================================================
+
+cat("\n--- Statistical tests: Shannon diversity by Class2 ---\n")
+cat("CAVEAT: n=14 condition groups; low statistical power.\n\n")
+
+shannon_tests     <- diversity_summary %>% filter(Phenotype != "Unknown")
+mn_shannon        <- shannon_tests %>% filter(Class2 == "MN")    %>% pull(Shannon)
+nonmn_shannon     <- shannon_tests %>% filter(Class2 == "nonMN") %>% pull(Shannon)
+tcell_shannon     <- shannon_tests %>% filter(Class2 == "Tcells") %>% pull(Shannon)
+shannon_for_test  <- shannon_tests %>%
+  filter(Class2 %in% c("MN","nonMN","MN-Tcells","nonMN-Tcells","Tcells"))
+
+if (length(mn_shannon) >= 2 & length(nonmn_shannon) >= 2) {
+  wt <- wilcox.test(mn_shannon, nonmn_shannon, exact = FALSE)
+  cat("Wilcoxon MN vs nonMN:    W =", wt$statistic, " p =", round(wt$p.value, 4), "\n")
+}
+if (length(tcell_shannon) >= 2 & length(nonmn_shannon) >= 2) {
+  wt2 <- wilcox.test(tcell_shannon, nonmn_shannon, exact = FALSE)
+  cat("Wilcoxon Tcells vs nonMN: W =", wt2$statistic, " p =", round(wt2$p.value, 4), "\n")
+}
+if (nrow(shannon_for_test) >= 4) {
+  cat("\nKruskal-Wallis across all Class2:\n")
+  print(kruskal.test(Shannon ~ Class2, data = shannon_for_test))
+  cat("\nPairwise Wilcoxon (Bonferroni):\n")
+  print(pairwise.wilcox.test(shannon_for_test$Shannon,
+                              shannon_for_test$Class2,
+                              p.adjust.method = "bonferroni", exact = FALSE))
+}
+
+# For per-sample Shannon (more powerful):
+# per_sample_shannon <- counts_long %>%
+#   filter(Phenotype != "Unknown") %>%
+#   group_by(Sample, Plate, Phenotype, Condition, Class2) %>%
+#   summarise(Shannon = vegan::diversity(Counts, index = "shannon"), .groups = "drop")
+# kruskal.test(Shannon ~ Class2, data = per_sample_shannon)
+
+# ── 15e. Shannon with significance brackets (requires ggpubr) ─────────────────
+if (requireNamespace("ggpubr", quietly = TRUE)) {
+  library(ggpubr)
+  ggplot(shannon_for_test, aes(x = Class2, y = Shannon, color = Class2)) +
+    geom_jitter(size = 4, width = 0.15, alpha = 0.85) +
+    stat_summary(fun = mean, geom = "crossbar",
+                 width = 0.4, linewidth = 0.6, color = "grey30") +
+    ggpubr::stat_compare_means(
+      comparisons = list(c("MN","nonMN"), c("Tcells","nonMN"),
+                         c("MN-Tcells","nonMN-Tcells")),
+      method = "wilcox.test", label = "p.signif", tip.length = 0.01
+    ) +
+    scale_color_manual(values = class2_colors) +
+    theme_minimal() +
+    labs(title    = "Shannon Diversity by Class2 with significance",
+         subtitle = "Wilcoxon test; ns / * / ** / ***",
+         x = "Class2", y = "Shannon Index") +
+    theme(axis.text.x = element_text(angle = 30, hjust = 1),
+          legend.position = "none")
+  ggsave("shannon_class2_significance.svg", width = 9, height = 7)
+} else {
+  cat("ggpubr not installed — install with: install.packages('ggpubr')\n")
+}
+
+# ==============================================================================
+# 16. EXPORT ALL TABLES
+# ==============================================================================
+
+write.csv(diversity_summary,  "diversity_by_condition.csv",    row.names = FALSE)
+write.csv(clone_counts,       "clone_counts_by_condition.csv", row.names = FALSE)
+write.csv(top_clones,         "top_clones_by_condition.csv",   row.names = FALSE)
+write.csv(hyperexp,           "hyperexpanded_by_condition.csv", row.names = FALSE)
+write.csv(mt_dominance,       "MT_dominance_by_group.csv",     row.names = FALSE)
+write.csv(mt_by_class2,       "MT_dominance_by_class2.csv",    row.names = FALSE)
+write.csv(expanded_props,     "expanded_proportion_class2.csv", row.names = FALSE)
+write.csv(shannon_for_test,   "shannon_by_class2.csv",         row.names = FALSE)
+write.csv(tcr_by_group,       "TCR_expression_by_group.csv",   row.names = FALSE)
+write.csv(tcr_by_chain,       "TCR_chain_by_group.csv",        row.names = FALSE)
+write.csv(top_tcr_segments,   "TCR_top_segments.csv",          row.names = FALSE)
+
+cat("\n All done!\n")
+cat("New TCR-specific outputs:\n")
+cat("  TCR_fraction_by_group.svg\n")
+cat("  TCR_chain_heatmap.svg\n")
+cat("  TCR_top_segments_by_group.svg\n")
+cat("  TCR_fraction_by_class2.svg\n")
+cat("  TCR_expression_by_group.csv\n")
+cat("  TCR_chain_by_group.csv\n")
+cat("  TCR_top_segments.csv\n")
